@@ -922,59 +922,65 @@ export class GooseRuntime {
             delivered = Promise.resolve({ ok: true, undelivered: true });
             return;
           }
-          delivered = this.forwarded(entry, agent.key, key, gateway, {
-            ...options,
-            ...chosen,
-            activity: { ...activity, current: valid },
-            prompt: async (fresh) => {
-              if (!valid()) return undefined;
-              // A wake is rebuilt as it is sent, as a refresh would be.
-              if (!fresh && !wake) return { text, shown };
-              const rebuilt = await prompt(fresh, key, valid);
-              return {
-                text: this.review(
-                  entry,
-                  rebuilt.text,
-                  notes,
-                  channel,
-                  noteRoot,
-                  key,
-                ),
-                shown: rebuilt.shown,
-              };
-            },
-          });
+          delivered = this.retryCooldown(() =>
+            this.forwarded(entry, agent.key, key, gateway, {
+              ...options,
+              ...chosen,
+              activity: { ...activity, current: valid },
+              prompt: async (fresh) => {
+                if (!valid()) return undefined;
+                // A wake is rebuilt as it is sent, as a refresh would be.
+                if (!fresh && !wake) return { text, shown };
+                const rebuilt = await prompt(fresh, key, valid);
+                return {
+                  text: this.review(
+                    entry,
+                    rebuilt.text,
+                    notes,
+                    channel,
+                    noteRoot,
+                    key,
+                  ),
+                  shown: rebuilt.shown,
+                };
+              },
+            }),
+          );
           return;
         }
-        delivered = entry.sessions.deliver(key, text, shown, {
-          ...options,
-          ...(chooseModel ? { route: chooseModel } : {}),
-          ...activity,
-          ...(wake ? { current } : {}),
-          // Built again as it is handed over: a wake, to read what is
-          // current; a session closed since, for what the new one has not
-          // been shown; and a message whose session took other section
-          // choices while it waited, so its Canvas says what the
-          // instructions of the turn it joins or starts say.
-          refresh: async (fresh = false) => {
-            const same =
-              JSON.stringify(this.installed(entry, channel, key) ?? null) ===
-              built.choices;
-            const ready =
-              wake || fresh || !same ? await prompt(fresh, key, valid) : built;
-            const text = this.review(
-              entry,
-              ready.text,
-              notes,
-              channel,
-              noteRoot,
-              key,
-            );
-            return marking ? marked(text, marking) : text;
-          },
-          // A Solo chat takes the name goose gives its first session.
-          ...(solo && named ? { named } : {}),
-        });
+        delivered = this.retryCooldown(() =>
+          entry.sessions.deliver(key, text, shown, {
+            ...options,
+            ...(chooseModel ? { route: chooseModel } : {}),
+            ...activity,
+            ...(wake ? { current } : {}),
+            // Built again as it is handed over: a wake, to read what is
+            // current; a session closed since, for what the new one has not
+            // been shown; and a message whose session took other section
+            // choices while it waited, so its Canvas says what the
+            // instructions of the turn it joins or starts say.
+            refresh: async (fresh = false) => {
+              const same =
+                JSON.stringify(this.installed(entry, channel, key) ?? null) ===
+                built.choices;
+              const ready =
+                wake || fresh || !same
+                  ? await prompt(fresh, key, valid)
+                  : built;
+              const text = this.review(
+                entry,
+                ready.text,
+                notes,
+                channel,
+                noteRoot,
+                key,
+              );
+              return marking ? marked(text, marking) : text;
+            },
+            // A Solo chat takes the name goose gives its first session.
+            ...(solo && named ? { named } : {}),
+          }),
+        );
       },
     );
     const handed = handoff.done;
@@ -1039,11 +1045,25 @@ export class GooseRuntime {
         if (result.undelivered) agent.restoreNotes?.(channel, notes, noteRoot);
         // Of the messages one turn answered, only one has its error. An
         // answer goose wrote without `send` stays in local activity.
-        if (result.error !== undefined)
+        if (result.error !== undefined) {
           return this.report(agent, channel, event, result.error, topLevel);
+        }
       })
       .catch((error) => console.warn("goose turn failed", error))
       .finally(() => this.notify());
+  }
+
+  private async retryCooldown(run: () => Promise<Settled>): Promise<Settled> {
+    const first = await run();
+    const delay =
+      first.error === undefined ? undefined : cooldownDelay(first.error);
+    if (delay === undefined) return first;
+    console.warn(
+      "goose turn hit a gateway cooldown; retrying once",
+      first.error,
+    );
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return run();
   }
 
   /** Runs a standalone turn, such as a watch's or a timer's, in a one-off
@@ -1526,11 +1546,15 @@ export class GooseRuntime {
     error: string,
     topLevel: boolean,
   ) {
+    const gateway = gatewayFailure(error);
+    if (gateway) console.warn("goose turn failed", error);
     return this.post(
       agent,
       channel,
       event,
-      `⚠️ I couldn't finish that: ${this.explain(error.slice(0, 500))}`,
+      gateway
+        ? "⚠️ Model gateway unavailable; turn dropped. Details are in the agent log."
+        : `⚠️ I couldn't finish that: ${this.explain(error.slice(0, 500))}`,
       topLevel,
       [["p", agent.owner]],
     );
@@ -1998,6 +2022,25 @@ type Owned = {
 };
 /** No binding, read as one: `bindSession` refuses it as malformed. */
 const MALFORMED = Object.freeze({});
+
+function cooldownDelay(error: string) {
+  if (
+    !/\b429\b|no deployments available|try again in\s+\d+(?:\.\d+)?\s*seconds?|cooldown/i.test(
+      error,
+    )
+  )
+    return undefined;
+  const seconds = Number(
+    error.match(/try again in\s+(\d+(?:\.\d+)?)\s*seconds?/i)?.[1] ?? 60,
+  );
+  return Math.min(60, Math.max(0, seconds)) * 1_000;
+}
+
+function gatewayFailure(error: string) {
+  return /\b(?:http\s*)?429\b|no deployments available|try again in\s+\d+(?:\.\d+)?\s*seconds?|cooldown|internalservererror|apiconnectionerror|litellm|error getting agent reply:\s*request failed/i.test(
+    error,
+  );
+}
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);

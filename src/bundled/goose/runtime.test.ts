@@ -2674,6 +2674,8 @@ const pluginWake = (root?: string) => ({
 const GOOSE_SETTINGS =
   "buzz://settings?section=agents&provider=buzz.goose%2Fgoose";
 const REFUSED = `⚠️ I couldn't finish that: Goose's provider rejected its API key or sign-in. Head to [Settings](${GOOSE_SETTINGS}) to check its provider.`;
+const DROPPED =
+  "⚠️ Model gateway unavailable; turn dropped. Details are in the agent log.";
 /** ACP's refusal for credentials, as goose 1.57 sends it. */
 const AUTH_REQUIRED = {
   code: -32000,
@@ -2702,6 +2704,105 @@ const failing =
       },
     };
   };
+
+const failPrompts = (
+  failures: number,
+  error: Readonly<{ code: number; message: string; data?: unknown }>,
+  calls: string[],
+) => {
+  let left = failures;
+  return (spawn: FakeSpawn) =>
+    async (id: string, options: NonNullable<Parameters<FakeSpawn>[1]> = {}) => {
+      const process = await spawn(id, options);
+      return {
+        ...process,
+        write: async (data: string) => {
+          if (id !== "goose" || !data.includes('"method":"session/prompt"'))
+            return process.write(data);
+          calls.push(data);
+          if (left-- <= 0) return process.write(data);
+          options.onStdout?.(
+            `${JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(data).id, error })}\n`,
+          );
+        },
+      };
+    };
+};
+
+it("retries one cooldown 429 after at most 60 seconds and succeeds", async () => {
+  vi.useFakeTimers();
+  const calls: string[] = [];
+  const f = setup({
+    wrap: failPrompts(
+      1,
+      {
+        code: -32603,
+        message:
+          "HTTP 429: No deployments available, cooldown. Try again in 120 seconds",
+      },
+      calls,
+    ),
+  });
+  try {
+    await f.deliver(message("1", "@Gander hi"));
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(f.published).toEqual([]);
+  } finally {
+    f.runtime.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("retries a cooldown 429 only once, then posts one short failure", async () => {
+  vi.useFakeTimers();
+  const calls: string[] = [];
+  const f = setup({
+    wrap: failPrompts(
+      2,
+      {
+        code: -32603,
+        message: "HTTP 429: cooldown. Try again in 1 second",
+      },
+      calls,
+    ),
+  });
+  try {
+    await f.deliver(message("1", "@Gander hi"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(f.published).toHaveLength(1));
+    expect(calls).toHaveLength(2);
+    expect(f.published[0]?.content).toBe(
+      "⚠️ Model gateway unavailable; turn dropped. Details are in the agent log.",
+    );
+  } finally {
+    f.runtime.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("does not retry a non-retryable turn error and posts one short failure", async () => {
+  const calls: string[] = [];
+  const f = setup({
+    wrap: failPrompts(
+      1,
+      { code: -32603, message: "InternalServerError: upstream refused" },
+      calls,
+    ),
+  });
+  try {
+    await f.deliver(message("1", "@Gander hi"));
+    await vi.waitFor(() => expect(f.published).toHaveLength(1));
+    expect(calls).toHaveLength(1);
+    expect(f.published[0]?.content).toBe(
+      "⚠️ Model gateway unavailable; turn dropped. Details are in the agent log.",
+    );
+  } finally {
+    f.runtime.dispose();
+  }
+});
 
 // As goose 1.57 fails a turn.
 it.each([
@@ -2735,7 +2836,7 @@ it.each([
       message: "Internal error",
       data: "Error getting agent reply: Request failed: connection refused",
     },
-    "⚠️ I couldn't finish that: Internal error: Error getting agent reply: Request failed: connection refused",
+    DROPPED,
   ],
 ])("reports a turn whose goose %s", async (_, method, error, content) => {
   const f = setup({ wrap: failing(method, error) });
